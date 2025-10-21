@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Calculador de Paradas</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<style>
+  body{font-family:system-ui,Segoe UI,Roboto; margin:0; padding:16px; background:#0f172a; color:#e5e7eb}
+  .card{background:#111827; border:1px solid #1f2937; border-radius:12px; padding:12px; margin-bottom:12px}
+  label{font-size:12px; color:#9ca3af}
+  select,input[type=file],button{padding:8px; border-radius:10px; border:1px solid #1f2937; background:#0b1220; color:#e5e7eb}
+  button{background:#22c55e; color:#052e14; border:0; font-weight:700; cursor:pointer}
+  #map{height:520px; border-radius:12px; overflow:hidden}
+</style>
+</head>
+<body>
+<h2>🚌 Calculador de Puntos de Parada (Leaflet + CSV)</h2>
+
+<div class="card">
+  <div>
+    <label>nodos.csv (id,nombre,lat,lon)</label>
+    <input id="nodosFile" type="file" accept=".csv" />
+  </div>
+  <div style="margin-top:8px">
+    <label>aristas.csv (origen,destino,tiempo_min,distancia_km)</label>
+    <input id="aristasFile" type="file" accept=".csv" />
+  </div>
+  <div style="margin-top:8px; display:flex; gap:8px; flex-wrap:wrap">
+    <div><label>Optimizar por</label><br>
+      <select id="peso"><option value="tiempo_min">tiempo_min</option><option value="distancia_km">distancia_km</option></select>
+    </div>
+    <div><label>Tipo de grafo</label><br>
+      <select id="dirigido"><option value="0">No dirigido</option><option value="1">Dirigido</option></select>
+    </div>
+    <div><label>Origen</label><br><select id="origen"></select></div>
+    <div><label>Destino</label><br><select id="destino"></select></div>
+    <div style="align-self:end; display:flex; gap:8px">
+      <button id="btnCargar">Cargar CSV</button>
+      <button id="btnCalcular">Calcular ruta</button>
+    </div>
+  </div>
+  <p id="msg" style="margin:8px 0; color:#9ca3af">Sube los CSV y pulsa <b>Cargar CSV</b>.</p>
+</div>
+
+<div class="card"><div id="map"></div></div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
+<script>
+let NODOS=[], ARISTAS=[], GRAPH={}, map, markersLayer=L.layerGroup(), routeLayer=L.layerGroup();
+const $=id=>document.getElementById(id), msg=t=>($.msg.innerText=t);
+
+function parseFile(file){
+  return new Promise((res,rej)=>{
+    Papa.parse(file,{header:true,dynamicTyping:true,skipEmptyLines:true,
+      complete:r=>res(r.data), error:rej});
+  });
+}
+function buildGraph(){
+  GRAPH={}; const directed=$("dirigido").value==="1", wKey=$("peso").value;
+  NODOS.forEach(n=>GRAPH[n.id]=[]);
+  ARISTAS.forEach(a=>{
+    const w=Number(a[wKey]); if(!Number.isFinite(w))return;
+    GRAPH[a.origen]?.push({to:a.destino,w});
+    if(!directed) GRAPH[a.destino]?.push({to:a.origen,w});
+  });
+}
+function fillCombos(){
+  const ids=NODOS.map(n=>n.id);
+  $("origen").innerHTML=ids.map(i=>`<option>${i}</option>`).join("");
+  $("destino").innerHTML=ids.map(i=>`<option>${i}</option>`).join("");
+}
+function drawMarkers(){
+  markersLayer.clearLayers();
+  const pts=[]; NODOS.forEach(n=>{
+    pts.push([n.lat,n.lon]);
+    L.marker([n.lat,n.lon],{title:`${n.id} - ${n.nombre||n.id}`})
+      .bindTooltip(`${n.id} - ${n.nombre||n.id}`).addTo(markersLayer);
+  });
+  if(pts.length) map.fitBounds(L.latLngBounds(pts).pad(0.2));
+}
+function dijkstra(s,t){
+  const dist={}, prev={}, Q=new Set(Object.keys(GRAPH));
+  Q.forEach(v=>dist[v]=Infinity); dist[s]=0;
+  while(Q.size){
+    let u=null,b=Infinity; Q.forEach(v=>{if(dist[v]<b){b=dist[v];u=v;}});
+    if(u===null)break; Q.delete(u); if(u===t)break;
+    (GRAPH[u]||[]).forEach(e=>{
+      const alt=dist[u]+e.w; if(alt<dist[e.to]){dist[e.to]=alt; prev[e.to]=u;}
+    });
+  }
+  if(dist[t]===Infinity) return {path:null,cost:Infinity};
+  const path=[]; for(let u=t; u!==undefined; u=prev[u]) path.unshift(u);
+  return {path,cost:dist[t]};
+}
+function drawRoute(ids){
+  routeLayer.clearLayers(); if(!ids) return;
+  const coords=ids.map(id=>{const n=NODOS.find(x=>x.id===id); return [n.lat,n.lon];});
+  L.polyline(coords,{weight:6,opacity:.85}).addTo(routeLayer);
+  L.circleMarker(coords[0],{radius:8}).bindPopup("Origen").addTo(routeLayer);
+  L.circleMarker(coords.at(-1),{radius:8}).bindPopup("Destino").addTo(routeLayer);
+  map.fitBounds(L.latLngBounds(coords).pad(0.2));
+}
+
+window.addEventListener("load",()=>{
+  map=L.map("map"); L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+    {attribution:"© OpenStreetMap"}).addTo(map);
+  markersLayer.addTo(map); routeLayer.addTo(map); map.setView([14.6,-90.5],7);
+
+  $("btnCargar").onclick=async()=>{
+    if(!$("nodosFile").files.length||!$("aristasFile").files.length){msg("Sube ambos CSV.");return;}
+    NODOS=(await parseFile($("nodosFile").files[0]))
+      .map(r=>({id:String(r.id).trim(),nombre:r.nombre,lat:+r.lat,lon:+r.lon}));
+    ARISTAS=(await parseFile($("aristasFile").files[0]))
+      .map(r=>({origen:String(r.origen).trim(),destino:String(r.destino).trim(),
+                tiempo_min:+r.tiempo_min,distancia_km:+r.distancia_km}));
+    fillCombos(); buildGraph(); drawMarkers(); msg("Datos cargados. Elige origen/destino y calcula.");
+  };
+  $("btnCalcular").onclick=()=>{
+    if(!NODOS.length){msg("Primero carga los CSV.");return;}
+    buildGraph(); const o=$("origen").value, d=$("destino").value;
+    if(o===d){msg("Origen y destino no pueden ser iguales.");return;}
+    const {path,cost}=dijkstra(o,d);
+    if(!path){msg("No hay camino con el peso seleccionado."); routeLayer.clearLayers(); return;}
+    const inter=Math.max(0,path.length-2); drawRoute(path);
+    msg(`Ruta: ${path.join(" → ")} | Paradas intermedias: ${inter} | Costo (${ $("peso").value }): ${cost.toFixed(3)}`);
+  };
+});
+</script>
+</body>
+</html>
